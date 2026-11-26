@@ -1,20 +1,24 @@
+import logging
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.config import settings
 from app.database import get_db
 from app.dependencies import get_current_admin
+from app.models.invitation import JobInvitation, OnboardingSubmission
 from app.models.job import Job
 from app.models.scrape_session import ScrapeSession, UserImportedRealJob, UserImportedTemplate
 from app.models.user import User, UserStatus
-from app.schemas.auth import MessageResponse, UserResponse
+from app.schemas.auth import MessageResponse, NewPassword, UserResponse
+from app.schemas.invitation import AdminInvitationListResponse, to_admin_invitation_response
 from app.services import gmail
 from app.services.security import generate_token, hash_password, utcnow
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+logger = logging.getLogger(__name__)
 
 
 class AdminUserResponse(UserResponse):
@@ -31,7 +35,7 @@ class UpdateStatusRequest(BaseModel):
 
 
 class AdminResetPasswordRequest(BaseModel):
-    password: str | None = None
+    password: NewPassword | None = None
 
 
 def _serialize_user(user: User) -> AdminUserResponse:
@@ -100,11 +104,6 @@ def admin_reset_password(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
     if payload.password:
-        if len(payload.password) < 8:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Password must be at least 8 characters",
-            )
         user.hashed_password = hash_password(payload.password)
         user.reset_token = None
         user.reset_token_expires = None
@@ -120,9 +119,10 @@ def admin_reset_password(
     try:
         gmail.send_password_reset_email(user.email, reset_url)
     except Exception as exc:
+        logger.exception("Failed to send admin-initiated reset email")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Failed to send reset email: {exc}",
+            detail="Failed to send reset email. Please try again later.",
         ) from exc
 
     return MessageResponse(message="Password reset link sent to the user.")
@@ -148,7 +148,61 @@ def delete_user(
     db.query(ScrapeSession).filter(ScrapeSession.user_id == user.id).delete(synchronize_session=False)
     db.query(UserImportedTemplate).filter(UserImportedTemplate.user_id == user.id).delete(synchronize_session=False)
     db.query(UserImportedRealJob).filter(UserImportedRealJob.user_id == user.id).delete(synchronize_session=False)
+    invitation_ids = [row[0] for row in db.query(JobInvitation.id).filter(JobInvitation.user_id == user.id).all()]
+    if invitation_ids:
+        db.query(OnboardingSubmission).filter(OnboardingSubmission.invitation_id.in_(invitation_ids)).delete(
+            synchronize_session=False
+        )
+        db.query(JobInvitation).filter(JobInvitation.id.in_(invitation_ids)).delete(synchronize_session=False)
     db.delete(user)
     db.commit()
 
     return MessageResponse(message="Account removed.")
+
+
+@router.get("/invitations", response_model=AdminInvitationListResponse)
+def list_invitations(
+    current_admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    invitations = (
+        db.query(JobInvitation)
+        .options(
+            joinedload(JobInvitation.invited_job),
+            joinedload(JobInvitation.user),
+            joinedload(JobInvitation.submission),
+        )
+        .order_by(JobInvitation.id.desc())
+        .all()
+    )
+    return AdminInvitationListResponse(
+        items=[to_admin_invitation_response(inv) for inv in invitations],
+        total=len(invitations),
+    )
+
+
+@router.get("/invitations/{public_id}/photos/{photo_number}")
+def get_onboarding_photo(
+    public_id: str,
+    photo_number: int,
+    current_admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    if photo_number not in (1, 2):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Photo not found")
+    submission = (
+        db.query(OnboardingSubmission)
+        .join(JobInvitation, OnboardingSubmission.invitation_id == JobInvitation.id)
+        .filter(JobInvitation.public_id == public_id)
+        .first()
+    )
+    if not submission:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Photo not found")
+    data = submission.photo1 if photo_number == 1 else submission.photo2
+    content_type = submission.photo1_content_type if photo_number == 1 else submission.photo2_content_type
+    # Personal data: never cache, never sniff
+    return Response(
+        content=data,
+        media_type=content_type,
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )

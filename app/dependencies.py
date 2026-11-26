@@ -11,8 +11,12 @@ security = HTTPBearer()
 
 
 def ensure_admin_privileges(user: User) -> bool:
-    """Promote the configured admin email. Returns True if the user row changed."""
-    if user.email.lower() != settings.admin_email.lower():
+    """Promote the configured admin email once its mailbox ownership is proven.
+
+    Only applies to verified accounts, so registering the admin address without access to
+    that inbox grants nothing. Returns True if the user row changed.
+    """
+    if user.email.lower() != settings.admin_email.lower() or not user.is_verified:
         return False
 
     changed = False
@@ -21,9 +25,6 @@ def ensure_admin_privileges(user: User) -> bool:
         changed = True
     if user.status != UserStatus.active:
         user.status = UserStatus.active
-        changed = True
-    if not user.is_verified:
-        user.is_verified = True
         changed = True
     return changed
 
@@ -57,6 +58,6 @@ def get_current_user(
 
 
 def get_current_admin(current_user: User = Depends(get_current_user)) -> User:
-    if current_user.role != UserRole.admin and current_user.email.lower() != settings.admin_email.lower():
+    if current_user.role != UserRole.admin:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
     return current_user

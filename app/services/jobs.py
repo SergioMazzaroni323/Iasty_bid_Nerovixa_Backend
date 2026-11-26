@@ -1,11 +1,12 @@
-from sqlalchemy import asc, desc, or_
+from sqlalchemy import asc, desc, func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.job import EmploymentType, Job, WorkMode
 from app.models.job_template import JobTemplate
 from app.models.scrape_session import UserImportedTemplate
 from app.models.user import User
-from app.schemas.job import JobCreateRequest, JobSortField, SortOrder
+from app.schemas.job import JobSortField, SortOrder
 
 DEFAULT_JOB_COUNT = 243
 
@@ -65,30 +66,30 @@ def ensure_default_jobs(db: Session, user: User) -> int:
         )
         db.add(UserImportedTemplate(user_id=user.id, template_id=template.id))
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # A concurrent request already added these starter jobs (unique user/template index)
+        db.rollback()
     return db.query(Job).filter(Job.user_id == user.id).count()
 
 
-def seed_sample_jobs(db: Session, user: User) -> None:
-    ensure_default_jobs(db, user)
+def _like_pattern(value: str) -> str:
+    escaped = value.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
 
-def create_job(db: Session, user: User, payload: JobCreateRequest) -> Job:
-    job = Job(
-        user_id=user.id,
-        job_title=payload.job_title,
-        company_name=payload.company_name,
-        job_link=str(payload.job_link) if payload.job_link else None,
-        job_description=payload.job_description,
-        required_role=payload.required_role,
-        required_locations=payload.required_locations,
-        work_mode=payload.work_mode,
-        employment_type=payload.employment_type,
-        salary_expected=payload.salary_expected,
-        industry=payload.industry,
+def get_job_stats(db: Session, user: User) -> tuple[int, dict[WorkMode, int]]:
+    rows = (
+        db.query(Job.work_mode, func.count(Job.id))
+        .filter(Job.user_id == user.id)
+        .group_by(Job.work_mode)
+        .all()
     )
-    db.add(job)
-    return job
+    counts = {mode: 0 for mode in WorkMode}
+    for mode, count in rows:
+        counts[WorkMode(mode)] = count
+    return sum(counts.values()), counts
 
 
 def list_jobs(
@@ -110,14 +111,14 @@ def list_jobs(
     query = db.query(Job).filter(Job.user_id == user.id)
 
     if search:
-        term = f"%{search.strip()}%"
+        term = _like_pattern(search)
         query = query.filter(
             or_(
-                Job.job_title.ilike(term),
-                Job.company_name.ilike(term),
-                Job.job_description.ilike(term),
-                Job.required_role.ilike(term),
-                Job.industry.ilike(term),
+                Job.job_title.ilike(term, escape="\\"),
+                Job.company_name.ilike(term, escape="\\"),
+                Job.job_description.ilike(term, escape="\\"),
+                Job.required_role.ilike(term, escape="\\"),
+                Job.industry.ilike(term, escape="\\"),
             )
         )
 
@@ -134,7 +135,7 @@ def list_jobs(
         query = query.filter(Job.employment_type == employment_type)
 
     if location:
-        query = query.filter(Job.required_locations.ilike(f"%{location.strip()}%"))
+        query = query.filter(Job.required_locations.ilike(_like_pattern(location), escape="\\"))
 
     if is_real is not None:
         query = query.filter(Job.is_real.is_(is_real))
@@ -144,7 +145,8 @@ def list_jobs(
     sort_column = SORT_COLUMNS[sort_by]
     sort_direction = asc(sort_column) if sort_order == SortOrder.asc else desc(sort_column)
     items = (
-        query.order_by(desc(Job.is_real), sort_direction)
+        # Job.id tiebreaker keeps pages stable: bulk-inserted rows share the same created_at
+        query.order_by(desc(Job.is_real), sort_direction, desc(Job.id))
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()

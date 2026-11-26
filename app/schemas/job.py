@@ -66,6 +66,16 @@ class JobFilterOptionsResponse(BaseModel):
     industries: list[str]
 
 
+class WorkModeCount(BaseModel):
+    work_mode: WorkMode
+    count: int
+
+
+class JobStatsResponse(BaseModel):
+    total_jobs: int
+    work_modes: list[WorkModeCount]
+
+
 class ScrapeStopResponse(BaseModel):
     is_active: bool
     real_jobs: list[JobResponse]

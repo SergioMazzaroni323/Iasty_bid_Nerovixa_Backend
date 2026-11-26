@@ -1,3 +1,4 @@
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.job import EmploymentType, Job, WorkMode
@@ -123,6 +124,15 @@ def get_user_real_jobs(db: Session, user: User) -> list[Job]:
 
 
 def import_real_jobs_for_user(db: Session, user: User) -> list[Job]:
+    try:
+        _import_real_jobs(db, user)
+    except IntegrityError:
+        # Another request imported them first (unique user/real_job index); keep its rows
+        db.rollback()
+    return get_user_real_jobs(db, user)
+
+
+def _import_real_jobs(db: Session, user: User) -> None:
     imported_real_ids = {
         row[0]
         for row in db.query(UserImportedRealJob.real_job_id)
@@ -176,4 +186,3 @@ def import_real_jobs_for_user(db: Session, user: User) -> list[Job]:
         imported_real_ids.add(real_job.id)
 
     db.commit()
-    return get_user_real_jobs(db, user)

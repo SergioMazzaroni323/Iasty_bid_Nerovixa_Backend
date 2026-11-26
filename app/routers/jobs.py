@@ -10,10 +10,12 @@ from app.schemas.job import (
     JobListResponse,
     JobResponse,
     JobSortField,
+    JobStatsResponse,
     ScrapeNextResponse,
     ScrapeStatusResponse,
     ScrapeStopResponse,
     SortOrder,
+    WorkModeCount,
 )
 from app.services.job_templates import (
     get_scrape_status,
@@ -21,7 +23,7 @@ from app.services.job_templates import (
     start_scrape_session,
     stop_scrape_session,
 )
-from app.services.jobs import ensure_default_jobs, get_filter_options, list_jobs
+from app.services.jobs import ensure_default_jobs, get_filter_options, get_job_stats, list_jobs
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
@@ -64,6 +66,19 @@ def get_jobs(
         total=total,
         page=page,
         page_size=page_size,
+    )
+
+
+@router.get("/stats", response_model=JobStatsResponse)
+def job_stats(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ensure_default_jobs(db, current_user)
+    total, counts = get_job_stats(db, current_user)
+    return JobStatsResponse(
+        total_jobs=total,
+        work_modes=[WorkModeCount(work_mode=mode, count=count) for mode, count in counts.items()],
     )
 
 

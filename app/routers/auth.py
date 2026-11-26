@@ -1,3 +1,4 @@
+import logging
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -29,10 +30,7 @@ from app.services.security import (
 )
 
 router = APIRouter(prefix="/auth", tags=["auth"])
-
-
-def _is_admin_email(email: str) -> bool:
-    return email.lower() == settings.admin_email.lower()
+logger = logging.getLogger(__name__)
 
 
 @router.post("/register", response_model=MessageResponse, status_code=status.HTTP_201_CREATED)
@@ -43,13 +41,13 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email already registered")
 
     token = generate_token()
-    is_admin = _is_admin_email(email)
+    # The admin email is promoted only after it is verified (see ensure_admin_privileges)
     user = User(
         email=email,
         hashed_password=hash_password(payload.password),
         is_verified=False,
-        role=UserRole.admin if is_admin else UserRole.user,
-        status=UserStatus.active if is_admin else UserStatus.pending,
+        role=UserRole.user,
+        status=UserStatus.pending,
         verification_token=token,
         verification_token_expires=utcnow() + timedelta(hours=settings.verification_token_expire_hours),
     )
@@ -60,11 +58,12 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)):
     try:
         gmail.send_verification_email(email, verify_url)
     except Exception as exc:
+        logger.exception("Failed to send verification email")
         db.delete(user)
         db.commit()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Failed to send verification email: {exc}",
+            detail="Failed to send verification email. Please try again later.",
         ) from exc
 
     return MessageResponse(message="Verification link sent to your Gmail. Please check your inbox and spam folder.")
@@ -83,13 +82,9 @@ def verify_email(token: str, db: Session = Depends(get_db)):
     user.verification_token = None
     user.verification_token_expires = None
     ensure_admin_privileges(user)
-
-    if user.role != UserRole.admin:
-        user.status = UserStatus.pending
-
     db.commit()
 
-    if user.role == UserRole.admin:
+    if user.status == UserStatus.active:
         return MessageResponse(message="Email verified successfully. You can now log in.")
 
     return MessageResponse(
@@ -101,17 +96,13 @@ def verify_email(token: str, db: Session = Depends(get_db)):
 def resend_verification(payload: ForgotPasswordRequest, db: Session = Depends(get_db)):
     email = payload.email.lower()
     user = get_user_by_email(db, email)
+    generic = MessageResponse(
+        message="If an unverified account exists for this email, a verification link has been sent. Please check your inbox and spam folder."
+    )
 
-    if not user:
-        return MessageResponse(
-            message="If an unverified account exists for this email, a verification link has been sent. Please check your inbox and spam folder."
-        )
-
-    if user.is_verified:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Email is already verified. You can log in after admin approval.",
-        )
+    # Same response whether or not the account exists / is verified, to avoid account enumeration
+    if not user or user.is_verified:
+        return generic
 
     token = generate_token()
     user.verification_token = token
@@ -121,15 +112,10 @@ def resend_verification(payload: ForgotPasswordRequest, db: Session = Depends(ge
     verify_url = f"{settings.frontend_url}/verify-email?token={token}"
     try:
         gmail.send_verification_email(email, verify_url)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Failed to send verification email: {exc}",
-        ) from exc
+    except Exception:
+        logger.exception("Failed to resend verification email")
 
-    return MessageResponse(
-        message="Verification link sent to your Gmail. Please check your inbox and spam folder."
-    )
+    return generic
 
 
 @router.post("/login", response_model=TokenResponse)
@@ -184,11 +170,9 @@ def forgot_password(payload: ForgotPasswordRequest, db: Session = Depends(get_db
         reset_url = f"{settings.frontend_url}/reset-password?token={token}"
         try:
             gmail.send_password_reset_email(email, reset_url)
-        except Exception as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Failed to send reset email: {exc}",
-            ) from exc
+        except Exception:
+            # Don't reveal through a different response that this account exists
+            logger.exception("Failed to send password reset email")
 
     return MessageResponse(
         message="If an account exists for this email, a password reset link has been sent. Please check your inbox and spam folder."

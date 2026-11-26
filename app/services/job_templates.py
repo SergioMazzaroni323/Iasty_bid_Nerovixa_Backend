@@ -1,6 +1,7 @@
 import json
 import random
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.job import EmploymentType, Job, WorkMode
@@ -108,16 +109,13 @@ SALARY_RANGES = [
 
 
 def seed_job_templates(db: Session) -> None:
+    # Top up instead of deleting: user_imported_templates rows reference existing templates
     existing = db.query(JobTemplate).count()
-    if existing >= 1000:
+    if existing >= TEMPLATE_TARGET_COUNT:
         return
 
-    if existing > 0:
-        db.query(JobTemplate).delete()
-        db.commit()
-
     templates: list[JobTemplate] = []
-    for index in range(TEMPLATE_TARGET_COUNT):
+    for index in range(existing, TEMPLATE_TARGET_COUNT):
         title = random.choice(TITLES)
         level = random.choice(["Junior", "Mid", "Senior", "Lead", "Principal", ""])
         job_title = f"{level} {title}".strip() if level else title
@@ -242,7 +240,13 @@ def scrape_next_job(db: Session, user: User) -> tuple[Job | None, str]:
         )
         db.add(job)
         db.add(UserImportedTemplate(user_id=user.id, template_id=template_id))
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            # A concurrent request imported this template already; move on to the next one
+            db.rollback()
+            db.refresh(session)
+            continue
         db.refresh(job)
         return job, "added"
 

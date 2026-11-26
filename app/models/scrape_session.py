@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -19,6 +19,9 @@ class ScrapeSession(Base):
 
 class UserImportedTemplate(Base):
     __tablename__ = "user_imported_templates"
+    __table_args__ = (
+        Index("uq_user_imported_templates_user_template", "user_id", "template_id", unique=True),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True, nullable=False)
@@ -28,6 +31,9 @@ class UserImportedTemplate(Base):
 
 class UserImportedRealJob(Base):
     __tablename__ = "user_imported_real_jobs"
+    __table_args__ = (
+        Index("uq_user_imported_real_jobs_user_real_job", "user_id", "real_job_id", unique=True),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True, nullable=False)
